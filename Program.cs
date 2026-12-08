@@ -53,6 +53,8 @@ namespace VkWorkspaceSwitcher
         private readonly DarkButton add = new DarkButton();
         private readonly DarkButton more = new DarkButton();
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
+        private readonly NotifyIcon trayIcon = new NotifyIcon();
+        private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
         private readonly ToolStripMenuItem rename = new ToolStripMenuItem("Переименовать");
         private readonly ToolStripMenuItem headerColor = new ToolStripMenuItem("Цвет шапки…");
         private readonly ToolStripMenuItem folder = new ToolStripMenuItem("Открыть папку данных");
@@ -63,6 +65,7 @@ namespace VkWorkspaceSwitcher
         private readonly Image headerIcon;
         private bool busy;
         private bool closing;
+        private bool exitRequested;
         private bool deleting;
         private bool updatingTitles;
         private bool titlesPending;
@@ -147,16 +150,9 @@ namespace VkWorkspaceSwitcher
             footer.Controls.Add(more, 4, 0);
             layout.Controls.Add(footer, 0, 2);
 
-            menu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors()) { RoundedEdges = false };
-            menu.BackColor = Theme.Surface;
-            menu.ForeColor = Theme.Text;
-            menu.Font = Font;
-            menu.ShowImageMargin = false;
-            menu.ShowCheckMargin = false;
-            menu.Padding = new Padding(4);
             delete.ForeColor = Theme.Red;
             menu.Items.AddRange(new ToolStripItem[] { rename, headerColor, folder, new ToolStripSeparator(), delete, new ToolStripSeparator(), settings });
-            foreach (ToolStripItem item in menu.Items) item.Padding = new Padding(9, 5, 9, 5);
+            StyleMenu(menu);
             menu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e)
             {
                 if (busy) { e.Cancel = true; return; }
@@ -175,15 +171,68 @@ namespace VkWorkspaceSwitcher
             close.Click += async delegate { await CloseSelected(); };
             add.Click += async delegate { await AddProfile(); };
 
+            trayMenu.Items.Add("Открыть", null, delegate { RestoreFromTray(); });
+            ToolStripItem disconnect = trayMenu.Items.Add("Отключить профили", null, async delegate { await CloseProfiles(runtime.CloseLaunchedProfiles); });
+            trayMenu.Items.Add(new ToolStripSeparator());
+            ToolStripItem exit = trayMenu.Items.Add("Закрыть", null, delegate
+            {
+                if (busy) return;
+                exitRequested = true;
+                Close();
+            });
+            StyleMenu(trayMenu);
+            trayMenu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e)
+            {
+                // A modal editor or file picker owns input until it closes.
+                e.Cancel = Visible && !CanFocus;
+                disconnect.Enabled = exit.Enabled = !busy;
+            };
+            trayIcon.Icon = Theme.AppIcon;
+            trayIcon.Text = "VK WorkSpace Switcher";
+            trayIcon.ContextMenuStrip = trayMenu;
+            trayIcon.MouseDoubleClick += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) RestoreFromTray();
+            };
+
             Reload("default");
             refresh.Interval = 3000;
             refresh.Tick += delegate { if (!busy) RefreshStatuses(); };
             refresh.Start();
-            Shown += delegate { accounts.Focus(); RefreshWindowTitles(); };
-            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (busy) e.Cancel = true; };
+            Shown += delegate { trayIcon.Visible = true; accounts.Focus(); RefreshWindowTitles(); };
         }
 
         private AccountRow Selected { get { return accounts.SelectedItem as AccountRow; } }
+
+        private void StyleMenu(ContextMenuStrip target)
+        {
+            target.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors()) { RoundedEdges = false };
+            target.BackColor = Theme.Surface;
+            target.ForeColor = Theme.Text;
+            target.Font = Font;
+            target.ShowImageMargin = false;
+            target.ShowCheckMargin = false;
+            target.Padding = new Padding(4);
+            foreach (ToolStripItem item in target.Items) item.Padding = new Padding(9, 5, 9, 5);
+        }
+
+        private void RestoreFromTray()
+        {
+            if (Visible && !CanFocus) return;
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing && !exitRequested)
+            {
+                e.Cancel = true;
+                Hide();
+            }
+            base.OnFormClosing(e);
+        }
 
         private void Reload(string selectedId)
         {
@@ -286,10 +335,15 @@ namespace VkWorkspaceSwitcher
         private async Task CloseSelected()
         {
             AccountRow row = Selected;
-            if (row == null || !row.Running || busy) return;
+            if (row != null && row.Running) await CloseProfiles(delegate { runtime.Close(row.Profile); });
+        }
+
+        private async Task CloseProfiles(Action closeProfiles)
+        {
+            if (busy) return;
             busy = closing = true;
             UpdateActions();
-            try { await Task.Run(delegate { return runtime.Close(row.Profile); }); }
+            try { await Task.Run(closeProfiles); }
             catch (Exception error) { ShowError(error); }
             finally
             {
@@ -391,13 +445,18 @@ namespace VkWorkspaceSwitcher
 
         private void ShowError(Exception error)
         {
-            if (!IsDisposed) Theme.ShowError(this, error.Message);
+            if (IsDisposed) return;
+            if (!Visible) RestoreFromTray();
+            Theme.ShowError(this, error.Message);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             refresh.Stop();
             refresh.Dispose();
+            trayIcon.Visible = false;
+            trayIcon.Dispose();
+            trayMenu.Dispose();
             menu.Dispose();
             tooltips.Dispose();
             headerIcon.Dispose();

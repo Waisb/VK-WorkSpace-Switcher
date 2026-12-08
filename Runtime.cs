@@ -76,6 +76,7 @@ namespace VkWorkspaceSwitcher
         [DataMember] public int ProcessId;
         [DataMember] public long StartedUtcTicks;
         [DataMember] public string Executable;
+        [DataMember(EmitDefaultValue = false)] public bool? LaunchedBySwitcher;
     }
 
     public sealed class ProfileRuntime
@@ -123,10 +124,9 @@ namespace VkWorkspaceSwitcher
             finally { if (process != null) process.Dispose(); }
         }
 
-        // Deletion must distinguish a stopped process from unreadable metadata.
-        // The ordinary status reader is intentionally best effort; it is not a
-        // sufficient guard before removing a profile's local session data.
-        private Process ReadProcessForDeletion(Profile profile)
+        // Closing a group or deleting profile data requires distinguishing a
+        // stopped process from metadata that could not be verified.
+        private Process ReadVerifiedProcess(Profile profile, bool launchedOnly = false)
         {
             RunningProfile record;
             try
@@ -148,14 +148,19 @@ namespace VkWorkspaceSwitcher
             catch (DirectoryNotFoundException) { return null; }
             catch (Exception error)
             {
-                throw new InvalidOperationException("Не удалось проверить состояние этого аккаунта. Удаление отменено: " + error.Message, error);
+                throw new InvalidOperationException("Не удалось проверить запись процесса аккаунта. " + error.Message, error);
             }
+
+            // Older versions only adopted existing processes for the default
+            // profile. Its legacy records therefore have ambiguous ownership.
+            if (launchedOnly && !(record.LaunchedBySwitcher ?? (profile.Id != "default"))) return null;
 
             Process process = null;
             try
             {
                 try { process = Process.GetProcessById(record.ProcessId); }
                 catch (ArgumentException) { return null; }
+                IntPtr retainedHandle = process.Handle;
                 if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != record.StartedUtcTicks)
                     return null;
                 if (!String.Equals(process.MainModule.FileName, record.Executable, StringComparison.OrdinalIgnoreCase))
@@ -173,7 +178,7 @@ namespace VkWorkspaceSwitcher
                     try { if (process.HasExited) return null; }
                     catch (InvalidOperationException) { }
                 }
-                throw new InvalidOperationException("Не удалось убедиться, что этот аккаунт закрыт. Удаление отменено: " + error.Message, error);
+                throw new InvalidOperationException("Не удалось проверить процесс аккаунта. " + error.Message, error);
             }
             finally { if (process != null) process.Dispose(); }
         }
@@ -194,13 +199,14 @@ namespace VkWorkspaceSwitcher
             }
         }
 
-        private void SaveProcess(Profile profile, Process process)
+        private void SaveProcess(Profile profile, Process process, bool launchedBySwitcher)
         {
             Directory.CreateDirectory(runtimeDirectory);
             if ((File.GetAttributes(runtimeDirectory) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidOperationException("Папка состояния процесса не должна быть ссылкой.");
             RunningProfile record = new RunningProfile { ProfileId = profile.Id, ProcessId = process.Id,
-                StartedUtcTicks = process.StartTime.ToUniversalTime().Ticks, Executable = process.MainModule.FileName };
+                StartedUtcTicks = process.StartTime.ToUniversalTime().Ticks, Executable = process.MainModule.FileName,
+                LaunchedBySwitcher = launchedBySwitcher };
             string path = RecordPath(profile);
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             using (FileStream file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -252,11 +258,12 @@ namespace VkWorkspaceSwitcher
                     try { locked = mutex.WaitOne(15000); }
                     catch (AbandonedMutexException) { locked = true; }
                     if (!locked) throw new InvalidOperationException("Другой запуск ещё выполняется. Попробуйте через несколько секунд.");
-                    using (Process existing = ReadProcess(profile) ?? (profile.Id == "default" ? FindDefault() : null))
+                    Process tracked = ReadProcess(profile);
+                    using (Process existing = tracked ?? (profile.Id == "default" ? FindDefault() : null))
                     {
                         if (existing != null)
                         {
-                            SaveProcess(profile, existing);
+                            if (tracked == null) SaveProcess(profile, existing, false);
                             ApplyTitle(existing, profile);
                             ApplyHeader(existing, profile);
                             Focus(existing, profile);
@@ -269,7 +276,7 @@ namespace VkWorkspaceSwitcher
                     {
                         if (process.WaitForExit(1200))
                             throw new InvalidOperationException("VK WorkSpace завершился сразу после запуска. Возможно, этот профиль уже открыт вне лаунчера или клиент обновляется. Проверьте его окно и повторите запуск.");
-                        SaveProcess(profile, process);
+                        SaveProcess(profile, process, true);
                         ApplyTitle(process, profile);
                         ApplyHeader(process, profile);
                         Focus(process, profile);
@@ -345,6 +352,34 @@ namespace VkWorkspaceSwitcher
             }
         }
 
+        public void CloseLaunchedProfiles()
+        {
+            using (Mutex mutex = new Mutex(false, mutexName))
+            {
+                bool locked = false;
+                try
+                {
+                    try { locked = mutex.WaitOne(15000); }
+                    catch (AbandonedMutexException) { locked = true; }
+                    if (!locked) throw new InvalidOperationException("Другое действие с аккаунтом ещё выполняется. Попробуйте через несколько секунд.");
+
+                    List<string> errors = new List<string>();
+                    foreach (Profile profile in launcher.ReadRegisteredProfiles())
+                    {
+                        try
+                        {
+                            using (Process process = ReadVerifiedProcess(profile, true))
+                                CloseProcess(profile, process);
+                        }
+                        catch (Exception error) { errors.Add(profile.Name + " — " + error.Message); }
+                    }
+                    if (errors.Count != 0)
+                        throw new InvalidOperationException("Не удалось отключить некоторые профили." + Environment.NewLine + String.Join(Environment.NewLine, errors));
+                }
+                finally { if (locked) mutex.ReleaseMutex(); }
+            }
+        }
+
         // Caller has already confirmed deletion in the launcher. Hold the same
         // mutex as Open/Close until both data and process metadata are handled.
         public string Delete(Profile profile)
@@ -359,11 +394,11 @@ namespace VkWorkspaceSwitcher
                     try { locked = mutex.WaitOne(15000); }
                     catch (AbandonedMutexException) { locked = true; }
                     if (!locked) throw new InvalidOperationException("Другое действие с аккаунтом ещё выполняется. Попробуйте через несколько секунд.");
-                    using (Process process = ReadProcessForDeletion(profile))
+                    using (Process process = ReadVerifiedProcess(profile))
                     {
                         if (process != null) CloseProcess(profile, process);
                     }
-                    using (Process process = ReadProcessForDeletion(profile))
+                    using (Process process = ReadVerifiedProcess(profile))
                     {
                         if (process != null) throw new InvalidOperationException("Этот аккаунт ещё работает. Дождитесь его закрытия и повторите удаление.");
                     }
@@ -405,7 +440,9 @@ namespace VkWorkspaceSwitcher
             }
             uint owner;
             uint thread = GetWindowThreadProcessId(window, out owner);
-            if (owner != pid || thread == 0 || process.HasExited) return false;
+            if (process.HasExited) return false;
+            if (owner != pid || thread == 0)
+                throw new InvalidOperationException("Окно профиля изменилось. Повторите закрытие.");
             // Qt handles WM_QUIT by calling QCoreApplication::quit(), which
             // allows its normal shutdown path to run. WM_CLOSE just hides to tray.
             if (!PostThreadMessage(thread, 0x0012, IntPtr.Zero, IntPtr.Zero))

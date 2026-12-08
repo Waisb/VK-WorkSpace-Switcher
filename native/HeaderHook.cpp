@@ -113,7 +113,9 @@ bool findCaption(QtApi& qt, void* root, void*& caption, void*& header, int depth
 int apply(HWND window, const Packet& packet) {
     QtApi qt{};
     if (!qt.load()) return 2;
-    if (std::string(qt.version()) != "6.8.3") return 3;
+    // Checked against the x64 Qt libraries shipped with VK WorkSpace.
+    const std::string version = qt.version();
+    if (version != "6.8.3" && version != "6.11.3") return 3;
     void* root = qt.find(reinterpret_cast<uintptr_t>(window));
     if (!root) return 4;
     void* caption = nullptr;

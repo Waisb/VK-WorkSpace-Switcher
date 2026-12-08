@@ -81,6 +81,11 @@ namespace VkWorkspaceSwitcher
             }
         }
 
+        internal List<Profile> ReadRegisteredProfiles()
+        {
+            using (AcquireLock()) return ReadState().Profiles;
+        }
+
         public Profile AddProfile(string name)
         {
             RequireInitialized();
